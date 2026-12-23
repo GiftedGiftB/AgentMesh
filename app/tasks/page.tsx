@@ -8,29 +8,41 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { relativeTime } from "@/lib/utils";
 import type { Task } from "@/lib/types";
+import { ProxyRetryNotice } from "@/components/proxy-retry-notice";
 
 export default function TasksPage() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
+  const [retryKey, setRetryKey] = useState(0);
 
   useEffect(() => {
-    fetch("/api/tasks")
-      .then((r) => r.json())
-      .then((d) => {
-        setTasks(d.tasks ?? []);
-        setLoading(false);
-      })
-      .catch(() => setLoading(false));
+    let active = true;
+    const controller = new AbortController();
+    async function loadTasks() {
+      try {
+        const response = await fetch("/api/tasks", { signal: controller.signal });
+        const data = await response.json();
+        if (!response.ok) throw new Error("Task service unavailable");
+        if (!active) return;
+        setTasks(data.tasks ?? []);
+        setLoadError(false);
+      } catch {
+        if (active && !controller.signal.aborted) setLoadError(true);
+      } finally {
+        if (active) setLoading(false);
+      }
+    }
 
-    const interval = setInterval(() => {
-      fetch("/api/tasks")
-        .then((r) => r.json())
-        .then((d) => setTasks(d.tasks ?? []))
-        .catch(() => {});
-    }, 3000);
+    void loadTasks();
+    const interval = setInterval(loadTasks, 3000);
 
-    return () => clearInterval(interval);
-  }, []);
+    return () => {
+      active = false;
+      controller.abort();
+      clearInterval(interval);
+    };
+  }, [retryKey]);
 
   return (
     <div className="max-w-3xl mx-auto space-y-6">
@@ -49,11 +61,18 @@ export default function TasksPage() {
         </Button>
       </div>
 
+      {loadError && (
+        <ProxyRetryNotice onRetry={() => {
+          setLoading(true);
+          setRetryKey((key) => key + 1);
+        }} />
+      )}
+
       {loading ? (
         <div className="flex items-center justify-center py-20">
           <Loader2 className="h-6 w-6 animate-spin text-foreground-muted" />
         </div>
-      ) : tasks.length === 0 ? (
+      ) : loadError && tasks.length === 0 ? null : tasks.length === 0 ? (
         <div className="flex flex-col items-center justify-center py-20 gap-4 text-center">
           <p className="text-foreground-muted">No tasks yet.</p>
           <Button asChild variant="outline" size="sm">

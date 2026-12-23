@@ -91,10 +91,12 @@ export function TaskDetailClient({
   task: initialTask,
   events: initialEvents,
   execution: initialExecution,
+  refreshError = false,
 }: {
   task: Task;
   events: CoordinationEvent[];
   execution: ExecutionResult | null;
+  refreshError?: boolean;
 }) {
   const [live, setLive] = useState({ task: initialTask, events: initialEvents, execution: initialExecution });
   const [topology, setTopology] = useState<TopologySnapshot | null>(null);
@@ -199,6 +201,12 @@ export function TaskDetailClient({
 
   return (
     <div className="mx-auto w-full max-w-7xl px-6 py-8">
+      {refreshError && (
+        <div role="alert" className="mb-5 rounded-lg border border-warning/30 bg-warning/5 px-4 py-3 text-sm text-foreground-muted">
+          Could not refresh this task. The backend may be waking up or temporarily unavailable; updates will retry automatically.
+        </div>
+      )}
+
       {/* Breadcrumb + status */}
       <motion.div
         className="mb-6 flex flex-wrap items-center gap-3"

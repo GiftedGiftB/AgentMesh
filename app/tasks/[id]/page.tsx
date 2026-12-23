@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import { TaskDetailClient } from "./task-detail-client";
 import type { Task, CoordinationEvent, ExecutionResult } from "@/lib/types";
+import { ProxyRetryNotice } from "@/components/proxy-retry-notice";
 
 export default function TaskPage() {
   const { id } = useParams<{ id: string }>();
@@ -11,39 +12,51 @@ export default function TaskPage() {
   const [events, setEvents] = useState<CoordinationEvent[]>([]);
   const [execution, setExecution] = useState<ExecutionResult | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
+  const [notFound, setNotFound] = useState(false);
+  const [retryKey, setRetryKey] = useState(0);
 
   useEffect(() => {
     if (!id) return;
+    let active = true;
+    const controller = new AbortController();
 
-    // Initial fetch
-    fetch(`/api/tasks/${id}`)
-      .then((r) => r.json())
-      .then((d) => {
-        if (d.task) {
-          setTask(d.task);
-          setEvents(d.events ?? []);
-          setExecution(d.execution ?? null);
-        }
-        setLoading(false);
-      })
-      .catch(() => setLoading(false));
-
-    // Poll for updates every 2s while task is running
-    const interval = setInterval(() => {
-      fetch(`/api/tasks/${id}`)
-        .then((r) => r.json())
-        .then((d) => {
-          if (d.task) {
-            setTask(d.task);
-            setEvents(d.events ?? []);
-            setExecution(d.execution ?? null);
+    async function loadTask(initial = false) {
+      try {
+        const response = await fetch(`/api/tasks/${id}`, { signal: controller.signal });
+        const data = await response.json();
+        if (response.status === 404) {
+          if (active) {
+            setTask(null);
+            setNotFound(true);
+            setLoadError(false);
           }
-        })
-        .catch(() => {});
-    }, 2000);
+          return;
+        }
+        if (!response.ok) throw new Error("Task service unavailable");
+        if (active) {
+          setTask(data.task ?? null);
+          setEvents(data.events ?? []);
+          setExecution(data.execution ?? null);
+          setNotFound(!data.task);
+          setLoadError(false);
+        }
+      } catch {
+        if (active && !controller.signal.aborted) setLoadError(true);
+      } finally {
+        if (initial && active) setLoading(false);
+      }
+    }
 
-    return () => clearInterval(interval);
-  }, [id]);
+    void loadTask(true);
+    const interval = setInterval(() => loadTask(), 2000);
+
+    return () => {
+      active = false;
+      controller.abort();
+      clearInterval(interval);
+    };
+  }, [id, retryKey]);
 
   if (loading) {
     return (
@@ -58,14 +71,34 @@ export default function TaskPage() {
 
   if (!task) {
     return (
-      <div className="flex min-h-[60vh] items-center justify-center">
-        <div className="text-center space-y-2">
-          <p className="text-lg font-medium">Task not found</p>
-          <p className="text-muted-foreground text-sm">ID: {id}</p>
-        </div>
+      <div className="mx-auto flex min-h-[60vh] max-w-xl flex-col justify-center gap-4 px-6">
+        {notFound ? (
+          <div className="text-center space-y-2">
+            <p className="text-lg font-medium">Task not found</p>
+            <p className="text-muted-foreground text-sm">ID: {id}</p>
+          </div>
+        ) : loadError ? (
+          <p className="text-center text-lg font-medium">Unable to load task</p>
+        ) : (
+          <p className="text-center text-lg font-medium">Task data is unavailable</p>
+        )}
+        {notFound ? (
+          <ProxyRetryNotice
+            message="Task records are held in backend memory and may be cleared after a restart. You can retry the lookup."
+            onRetry={() => {
+              setLoading(true);
+              setRetryKey((key) => key + 1);
+            }}
+          />
+        ) : (
+          <ProxyRetryNotice onRetry={() => {
+            setLoading(true);
+            setRetryKey((key) => key + 1);
+          }} />
+        )}
       </div>
     );
   }
 
-  return <TaskDetailClient key={task.id} task={task} events={events} execution={execution} />;
+  return <TaskDetailClient key={task.id} task={task} events={events} execution={execution} refreshError={loadError} />;
 }
