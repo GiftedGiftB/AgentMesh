@@ -1,17 +1,15 @@
 import { config } from "dotenv";
 import express from "express";
 import { nanoid } from "nanoid";
+import { SseHub } from "@/lib/events/sse-hub";
+import { sseData } from "@/lib/events/sse";
 import { discoverAgents } from "@/lib/stellar/registry";
 import { StellarTestnetClient } from "@/lib/stellar/client";
 import { analyzeToken } from "@/agents/research-alpha/skills";
 import { scoreRisk } from "@/agents/risk-sentinel/skills";
-import type {
-  CoordinationEvent,
-  ExecutionResult,
-  Task,
-  TaskCreateInput,
-} from "@/lib/types";
-import { TaskCreateInputSchema } from "@/lib/types";
+import { createTaskHandler, type TaskRecord } from "@/server/create-task";
+import type { CoordinationEvent, Task } from "@/lib/types";
+import { createReadinessHandler } from "./readiness-route";
 
 config({ path: ".env.local" });
 config();
@@ -22,18 +20,12 @@ const app = express();
 app.use(express.json());
 app.use((_req, res, next) => {
   res.header("Access-Control-Allow-Origin", "*");
-  res.header("Access-Control-Allow-Headers", "Content-Type");
+  res.header("Access-Control-Allow-Headers", "Content-Type, Idempotency-Key");
   next();
 });
 
-type TaskRecord = {
-  task: Task;
-  events: CoordinationEvent[];
-  execution: ExecutionResult | null;
-};
-
 const store = new Map<string, TaskRecord>();
-const sseClients = new Map<string, Set<(data: string) => void>>();
+const streams = new SseHub();
 
 function emit(event: Omit<CoordinationEvent, "id" | "timestamp">): void {
   const full: CoordinationEvent = {
@@ -45,6 +37,7 @@ function emit(event: Omit<CoordinationEvent, "id" | "timestamp">): void {
   if (record) {
     record.events.push(full);
     record.task.updatedAt = full.timestamp;
+    record.task.revision = record.events.length;
     updateStatus(record.task, full);
     if (full.type === "execution.confirmed" && full.data) {
       const data = full.data as Record<string, unknown>;
@@ -54,6 +47,11 @@ function emit(event: Omit<CoordinationEvent, "id" | "timestamp">): void {
         txHash: data.txHash as string | undefined,
         ledger: data.ledger as number | undefined,
         feeCharged: data.feeCharged as string | undefined,
+        auditKey: data.auditKey as string | undefined,
+        sourceAccount: data.sourceAccount as string | undefined,
+        destinationAccount: data.destinationAccount as string | undefined,
+        amountXlm: data.amountXlm as string | undefined,
+        participants: data.participants as string[] | undefined,
         status: "succeeded",
         logs: (data.logs as string[]) ?? [],
         chain: "stellar-testnet",
@@ -62,7 +60,7 @@ function emit(event: Omit<CoordinationEvent, "id" | "timestamp">): void {
       };
     }
   }
-  sseClients.get(full.taskId)?.forEach((send) => send(JSON.stringify(full)));
+  streams.publish(full.taskId, sseData(full));
 }
 
 function updateStatus(task: Task, event: CoordinationEvent): void {
@@ -116,9 +114,17 @@ function updateStatus(task: Task, event: CoordinationEvent): void {
   }
 }
 
+// Liveness only: never add dependency checks here. Dependencies belong in /ready.
 app.get("/health", (_req, res) =>
-  res.json({ ok: true, network: "stellar-testnet", event: "Stellar Meridian 2026" })
+  res.json({
+    ok: true,
+    network: "stellar-testnet",
+    event: "Stellar Meridian 2026",
+    streams: streams.stats(),
+  })
 );
+
+app.get("/ready", createReadinessHandler());
 
 app.get("/tasks", (_req, res) => {
   const tasks = [...store.values()]
@@ -133,74 +139,34 @@ app.get("/tasks/:id", (req, res) => {
   return res.json(record);
 });
 
-app.post("/tasks", (req, res) => {
-  const parsed = TaskCreateInputSchema.safeParse(req.body);
-  if (!parsed.success) {
-    return res.status(400).json({ error: "invalid_input", issues: parsed.error.issues });
-  }
-
-  if (!process.env.GROQ_API_KEY?.trim() && !process.env.ANTHROPIC_API_KEY?.trim()) {
-    return res.status(503).json({
-      error: "Set GROQ_API_KEY or ANTHROPIC_API_KEY on the AgentMesh backend and restart it.",
-    });
-  }
-
-  const input: TaskCreateInput = parsed.data;
-  const id = nanoid(8);
-  const now = new Date().toISOString();
-  const task: Task = {
-    id,
-    title: input.title,
-    prompt: input.prompt,
-    category: input.category,
-    status: "submitted",
-    createdAt: now,
-    updatedAt: now,
-    participants: [],
-  };
-  store.set(id, {
-    task,
-    events: [
-      {
-        id: `${id}-init`,
-        taskId: id,
-        type: "task.submitted",
-        timestamp: now,
-        layer: "system",
-        payloadPreview: `New ${input.category} task accepted`,
-      },
-    ],
-    execution: null,
-  });
-  res.status(201).json({ task });
-  runPipeline(id, task).catch((error) => {
-    console.error("[pipeline]", error);
-    emit({
-      taskId: id,
-      type: "execution.failed",
-      fromAgent: ORCHESTRATOR,
-      layer: "system",
-      payloadPreview: "Agent discovery or evaluation failed. Check the backend logs.",
-    });
-  });
-});
+app.post(
+  "/tasks",
+  createTaskHandler({
+    store,
+    isConfigured: () =>
+      Boolean(process.env.GROQ_API_KEY?.trim() || process.env.ANTHROPIC_API_KEY?.trim()),
+    launch: (task) => {
+      runPipeline(task.id, task).catch((error) => {
+        console.error("[pipeline]", error);
+        emit({
+          taskId: task.id,
+          type: "execution.failed",
+          fromAgent: ORCHESTRATOR,
+          layer: "system",
+          payloadPreview: "Agent discovery or evaluation failed. Check the backend logs.",
+        });
+      });
+    },
+  })
+);
 
 app.get("/stream/:taskId", (req, res) => {
   const { taskId } = req.params;
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache");
   res.setHeader("Connection", "keep-alive");
-  for (const event of store.get(taskId)?.events ?? []) {
-    res.write(`data: ${JSON.stringify(event)}\n\n`);
-  }
-  const send = (data: string) => res.write(`data: ${data}\n\n`);
-  if (!sseClients.has(taskId)) sseClients.set(taskId, new Set());
-  sseClients.get(taskId)?.add(send);
-  const ping = setInterval(() => res.write(": ping\n\n"), 15_000);
-  req.on("close", () => {
-    clearInterval(ping);
-    sseClients.get(taskId)?.delete(send);
-  });
+  const replay = (store.get(taskId)?.events ?? []).map(sseData);
+  streams.subscribe(taskId, res, replay);
 });
 
 async function runPipeline(taskId: string, task: Task): Promise<void> {
@@ -326,6 +292,11 @@ async function runPipeline(taskId: string, task: Task): Promise<void> {
         txHash: result.txHash,
         ledger: result.ledger,
         feeCharged: result.feeCharged,
+        auditKey: result.auditKey,
+        sourceAccount: result.sourceAccount,
+        destinationAccount: result.destinationAccount,
+        amountXlm: result.amountXlm,
+        participants: [researcher.name, evaluator.name, executor.name],
         logs: [
           `payment ${result.amountXlm} XLM`,
           `audit key ${result.auditKey}`,
